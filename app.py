@@ -32,7 +32,7 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 7 days
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login", auto_error=False)
 
-DB_PATH = "dreams.db"
+DB_PATH = os.getenv("DB_PATH", "/tmp/dreams.db")
 
 # Payment info - EDIT THIS with your real card / method before deploying!
 PAYMENT_INFO = {
@@ -294,38 +294,45 @@ def generate_dream_analysis(dream_text: str, lang: str = "en") -> Dict[str, Any]
 
 # ==================== DATABASE HELPERS ====================
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception as e:
+        print(f"Database connection error: {e}")
+        raise
 
 def init_db():
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            email TEXT UNIQUE NOT NULL,
-            password_hash TEXT NOT NULL,
-            subscription TEXT DEFAULT 'free',
-            analyses_today INTEGER DEFAULT 0,
-            last_reset TEXT DEFAULT '',
-            created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-    c.execute("""
-        CREATE TABLE IF NOT EXISTS dream_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            dream_text TEXT NOT NULL,
-            analysis TEXT NOT NULL,
-            lang TEXT DEFAULT 'en',
-            timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (user_id) REFERENCES users (id)
-        )
-    """)
-    conn.commit()
-    conn.close()
-    print("Database initialized successfully.")
+    try:
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                subscription TEXT DEFAULT 'free',
+                analyses_today INTEGER DEFAULT 0,
+                last_reset TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS dream_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                dream_text TEXT NOT NULL,
+                analysis TEXT NOT NULL,
+                lang TEXT DEFAULT 'en',
+                timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users (id)
+            )
+        """)
+        conn.commit()
+        conn.close()
+        print("Database initialized successfully.")
+    except Exception as e:
+        print(f"Database initialization error: {e}")
 
 def get_user_by_email(email: str):
     conn = get_db()
@@ -334,18 +341,26 @@ def get_user_by_email(email: str):
     return dict(user) if user else None
 
 def create_user(email: str, password: str) -> int:
-    conn = get_db()
-    hashed = pwd_context.hash(password)
-    today = date.today().isoformat()
-    c = conn.cursor()
-    c.execute(
-        "INSERT INTO users (email, password_hash, last_reset) VALUES (?, ?, ?)",
-        (email, hashed, today)
-    )
-    user_id = c.lastrowid
-    conn.commit()
-    conn.close()
-    return user_id
+    try:
+        # bcrypt has a hard 72-byte limit
+        if len(password.encode("utf-8")) > 72:
+            password = password[:72]
+        
+        conn = get_db()
+        hashed = pwd_context.hash(password)
+        today = date.today().isoformat()
+        c = conn.cursor()
+        c.execute(
+            "INSERT INTO users (email, password_hash, last_reset) VALUES (?, ?, ?)",
+            (email, hashed, today)
+        )
+        user_id = c.lastrowid
+        conn.commit()
+        conn.close()
+        return user_id
+    except Exception as e:
+        print(f"Create user error: {e}")
+        raise
 
 def update_subscription(user_id: int, new_tier: str):
     conn = get_db()
@@ -1857,21 +1872,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
 @app.post("/register")
 async def register(user: UserRegister):
-    if get_user_by_email(user.email):
-        raise HTTPException(status_code=400, detail="Email already registered")
-    
-    if len(user.password) < 6:
-        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
-    
-    user_id = create_user(user.email, user.password)
-    # Auto create token
-    access_token = create_access_token(data={"sub": user.email})
-    new_user = get_user_by_email(user.email)
-    return {
-        "access_token": access_token,
-        "token_type": "bearer",
-        "user": {k: new_user[k] for k in ["id", "email", "subscription", "analyses_today"]}
-    }
+    try:
+        if get_user_by_email(user.email):
+            raise HTTPException(status_code=400, detail="Email already registered")
+        
+        if len(user.password) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+        
+        user_id = create_user(user.email, user.password)
+        access_token = create_access_token(data={"sub": user.email})
+        new_user = get_user_by_email(user.email)
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user": {k: new_user[k] for k in ["id", "email", "subscription", "analyses_today"]}
+        }
+    except Exception as e:
+        print(f"Registration error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Registration failed. Please try again or contact support.")
 
 @app.post("/login")
 async def login(user: UserLogin):
